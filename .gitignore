@@ -45,3 +45,5 @@ lab/
 # Type checker / linter / test caches
 .ruff_cache/
 .pytest_cache/
+
+.venv
