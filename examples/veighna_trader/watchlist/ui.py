@@ -1,7 +1,9 @@
-"""Read-only table of saved A-share screening results."""
+"""Display and refresh local A-share screening results."""
 
 import csv
+import sys
 from math import isfinite
+from pathlib import Path
 
 from vnpy.event import EventEngine
 from vnpy.trader.engine import MainEngine
@@ -30,6 +32,8 @@ COLUMNS = {
 CODE_COLUMN = list(COLUMNS).index("code")
 STATUS_COLUMN = list(COLUMNS).index(CONFIRMED)
 SORT_ROLE = Qt.ItemDataRole.UserRole
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+SCREEN_SCRIPT_PATH = Path(__file__).resolve().parents[2] / "alpha_research" / "screen_short_hold.py"
 
 
 def make_item(key: str, value: str) -> QtGui.QStandardItem:
@@ -96,12 +100,19 @@ class WatchlistWidget(QtWidgets.QWidget):
         self.search.setPlaceholderText("搜索股票代码或交易所")
         self.search.setMaximumWidth(320)
         self.confirmed = QtWidgets.QCheckBox("只看收盘确认")
-        self.refresh_button = QtWidgets.QPushButton("刷新名单")
-        self.refresh_button.setToolTip("重新读取 lab 目录中最新日期的 CSV")
+        self.refresh_button = QtWidgets.QPushButton("刷新并重新选股")
+        self.refresh_button.setToolTip("根据本地日线重新选股，完成后载入最新名单")
         self.summary = QtWidgets.QLabel()
         self.summary.setTextFormat(Qt.TextFormat.PlainText)
         self.summary.setWordWrap(True)
         self.summary.setToolTip(str(self.engine.directory))
+        self.screen_process = QtCore.QProcess(self)
+        self.screen_process.readyReadStandardOutput.connect(self._read_screen_output)
+        self.screen_process.readyReadStandardError.connect(self._read_screen_output)
+        self.screen_process.finished.connect(self._screen_finished)
+        self.screen_process.errorOccurred.connect(self._screen_error)
+        self.screen_output = ""
+        self.screening = False
 
         controls = QtWidgets.QHBoxLayout()
         controls.setSpacing(12)
@@ -141,7 +152,7 @@ class WatchlistWidget(QtWidgets.QWidget):
         layout.addWidget(QtWidgets.QLabel("历史收盘数据   ·   序号沿用选股脚本的排序   ·   股数与亏损为模拟值"))
 
         self.dates.currentTextChanged.connect(self.load_day)
-        self.refresh_button.clicked.connect(self.refresh)
+        self.refresh_button.clicked.connect(self.start_screening)
         self.search.textChanged.connect(self.apply_filter)
         self.confirmed.toggled.connect(self.apply_filter)
 
@@ -156,18 +167,72 @@ class WatchlistWidget(QtWidgets.QWidget):
             self.dates.addItems(self.engine.dates())
         self.load_day(self.dates.currentText())
 
+    def start_screening(self) -> None:
+        """Run the local screener without blocking the trader window."""
+        if self.screening:
+            return
+
+        self.screening = True
+        self.screen_output = ""
+        self.refresh_button.setEnabled(False)
+        self.refresh_button.setText("正在重新选股…")
+        self.message = "正在根据本地日线重新选股，请稍候。"
+        self.apply_filter()
+        self.screen_process.setWorkingDirectory(str(PROJECT_ROOT))
+        self.screen_process.start(sys.executable, ["-X", "utf8", str(SCREEN_SCRIPT_PATH)])
+
+    def _read_screen_output(self) -> None:
+        output = bytes(self.screen_process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        errors = bytes(self.screen_process.readAllStandardError()).decode("utf-8", errors="replace")
+        self.screen_output += output + errors
+
+    def _screen_finished(self, exit_code: int, exit_status: QtCore.QProcess.ExitStatus) -> None:
+        if not self.screening:
+            return
+
+        self._read_screen_output()
+        self._finish_screening()
+        if exit_code != 0 or exit_status != QtCore.QProcess.ExitStatus.NormalExit:
+            detail = self.screen_output.strip()[-1000:]
+            self.message = "重新选股失败，请检查本地日线和数据库配置。"
+            if detail:
+                self.message += f"\n{detail}"
+            self.apply_filter()
+            return
+
+        self.refresh()
+        if self.dates.currentText() and self.message in ("", "本次筛选没有符合条件的股票。"):
+            self.message = (
+                f"选股完成，已载入 {self.dates.currentText()} 名单。"
+                f"候选 {self.model.rowCount()} 只，收盘确认 {self.confirmed_count} 只。"
+            )
+            self.apply_filter()
+
+    def _screen_error(self, error: QtCore.QProcess.ProcessError) -> None:
+        if error != QtCore.QProcess.ProcessError.FailedToStart or not self.screening:
+            return
+
+        self._finish_screening()
+        self.message = f"无法启动选股程序。{self.screen_process.errorString()}"
+        self.apply_filter()
+
+    def _finish_screening(self) -> None:
+        self.screening = False
+        self.refresh_button.setEnabled(True)
+        self.refresh_button.setText("刷新并重新选股")
+
     def load_day(self, day: str) -> None:
         self.model.removeRows(0, self.model.rowCount())
         self.confirmed_count = 0
         self.message = ""
         if not day:
-            self.message = "尚无选股名单。请在工程根目录运行 screen_short_hold.py，再点“刷新名单”。"
+            self.message = "尚无选股名单。点击“刷新并重新选股”即可生成名单。"
         else:
             try:
                 rows = self.engine.read(day, list(COLUMNS))
                 items = [[make_item(key, row[key]) for key in COLUMNS] for row in rows]
             except (OSError, csv.Error, ValueError) as exc:
-                self.message = f"无法读取 {day} 名单，请检查 CSV 后刷新。{exc}"
+                self.message = f"无法读取 {day} 名单，请检查 CSV 后重试。{exc}"
             else:
                 for cells in items:
                     self.model.appendRow(cells)
