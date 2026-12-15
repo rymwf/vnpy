@@ -1,3 +1,5 @@
+from importlib.util import find_spec
+
 from vnpy.event import EventEngine
 from vnpy.trader.engine import MainEngine
 from vnpy.trader.ui import MainWindow, create_qapp
@@ -16,6 +18,12 @@ def main():
     main_engine = MainEngine(event_engine)
 
     main_engine.add_gateway(CtpGateway)
+
+    if (akshare_spec := find_spec("vnpy_akshare")) and akshare_spec.origin:
+        from vnpy_akshare import AkshareGateway
+
+        main_engine.add_gateway(AkshareGateway)
+
     main_engine.add_app(CtaStrategyApp)
     main_engine.add_app(CtaBacktesterApp)
     main_engine.add_app(WatchlistApp)

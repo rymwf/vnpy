@@ -1,11 +1,12 @@
-"""Polling market data gateway backed by AKShare."""
+"""Polling A-share market data from Sina, Tencent and AKShare."""
 
 from collections.abc import Mapping
-from datetime import date, datetime
+from datetime import datetime
 from math import isfinite
 from threading import Event, Lock, Thread
 from typing import Any
-from zoneinfo import ZoneInfo
+
+from requests import RequestException, Session
 
 from vnpy.event import EventEngine
 from vnpy.trader.constant import Exchange, Product
@@ -18,8 +19,13 @@ from vnpy.trader.object import (
     TickData,
 )
 
+from .quotes import CHINA_TZ, SINA, TENCENT, fetch_quotes
 
-CHINA_TZ: ZoneInfo = ZoneInfo("Asia/Shanghai")
+
+AUTO = "自动"
+EASTMONEY = "东方财富"
+SOURCES = {"auto": AUTO, "sina": SINA, "tencent": TENCENT, "eastmoney": EASTMONEY}
+BATCH_SIZE = 50
 DEFAULT_POLL_INTERVAL: float = 5.0
 SUPPORTED_EXCHANGES: tuple[Exchange, ...] = (Exchange.SSE, Exchange.SZSE, Exchange.BSE)
 
@@ -115,7 +121,8 @@ class AkshareGateway(BaseGateway):
     """A-share quote polling gateway with no trading capabilities."""
 
     default_name: str = "AKSHARE"
-    default_setting: dict[str, str | int | float | bool] = {
+    default_setting: dict[str, Any] = {
+        "source": list(SOURCES.values()),
         "poll_interval": 5,
         "symbol_list": "",
     }
@@ -125,21 +132,23 @@ class AkshareGateway(BaseGateway):
         super().__init__(event_engine, gateway_name)
 
         self.poll_interval: float = DEFAULT_POLL_INTERVAL
+        self.source: str = AUTO
         self.api: Any = None
         self.subscriptions: dict[tuple[str, Exchange], SubscribeRequest] = {}
         self.subscriptions_lock: Lock = Lock()
         self.lifecycle_lock: Lock = Lock()
         self.stop_event: Event = Event()
+        self.wake_event: Event = Event()
         self.thread: Thread | None = None
-        self.last_volumes: dict[tuple[str, Exchange], tuple[date, float]] = {}
-        self.last_signatures: dict[tuple[str, Exchange], tuple[float, ...]] = {}
-        self.failed_symbols: set[tuple[str, Exchange]] = set()
+        self.last_ticks: dict[str, TickData] = {}
+        self.failed_symbols: set[str] = set()
 
     def connect(self, setting: dict[str, Any]) -> None:
-        """Load AKShare and start the quote polling worker."""
-        thread: Thread | None = self.thread
-        if thread and thread.is_alive():
-            self.write_log("AKShare 行情轮询线程仍在运行")
+        """Start polling or switch the running worker to a new configuration."""
+        source = str(setting.get("source", AUTO)).strip()
+        source = SOURCES.get(source.lower(), source)
+        if source not in SOURCES.values():
+            self.write_log(f"不支持的行情源：{source}")
             return
 
         try:
@@ -151,23 +160,38 @@ class AkshareGateway(BaseGateway):
             self.write_log("轮询间隔必须是大于 0 的秒数")
             return
 
-        try:
-            import akshare
-        except ModuleNotFoundError as exc:
-            self.write_log(f"无法导入 AKShare，请运行 pip install akshare：{exc}")
-            return
+        if source == EASTMONEY:
+            try:
+                import akshare
+            except ImportError as exc:
+                self.write_log(f"无法导入 AKShare，请运行 pip install akshare：{exc}")
+                return
+            if not callable(getattr(akshare, "stock_bid_ask_em", None)):
+                self.write_log("当前 AKShare 未提供 stock_bid_ask_em 行情接口")
+                return
+            self.api = akshare
 
-        if not callable(getattr(akshare, "stock_bid_ask_em", None)):
-            self.write_log("当前 AKShare 未提供 stock_bid_ask_em 行情接口")
-            return
-
-        self.api = akshare
-        self.poll_interval = poll_interval
-        self.register_symbols(str(setting.get("symbol_list", "")))
-        self.stop_event.clear()
-        self.thread = Thread(target=self.run, name="AKShareQuotePolling", daemon=True)
-        self.thread.start()
-        self.write_log(f"AKShare 行情连接成功，轮询间隔 {poll_interval:g} 秒")
+        with self.lifecycle_lock:
+            running = self.thread is not None and self.thread.is_alive()
+            if running and self.stop_event.is_set():
+                self.write_log("行情轮询线程正在关闭，请稍后再连接")
+                return
+            if not running or source != self.source:
+                # An explicit mode switch may cross from receipt time to exchange time.
+                self.last_ticks.clear()
+                self.failed_symbols.clear()
+            self.source = source
+            self.poll_interval = poll_interval
+            self.register_symbols(str(setting.get("symbol_list", "")))
+            if running:
+                # Discard in-flight responses from the old configuration.
+                self.wake_event.set()
+            else:
+                self.stop_event.clear()
+                self.thread = Thread(target=self.run, name="AKShareQuotePolling", daemon=True)
+                self.thread.start()
+        label = "自动（新浪优先，腾讯备用）" if source == AUTO else source
+        self.write_log(f"AKShare 行情源：{label}，轮询间隔 {poll_interval:g} 秒")
 
     def register_symbols(self, symbol_list: str) -> None:
         """Publish contract metadata for configured strategy symbols."""
@@ -193,6 +217,7 @@ class AkshareGateway(BaseGateway):
         """Stop the polling worker and prevent new quote events."""
         with self.lifecycle_lock:
             self.stop_event.set()
+            self.wake_event.set()
 
         thread: Thread | None = self.thread
         if thread and thread.is_alive():
@@ -259,60 +284,109 @@ class AkshareGateway(BaseGateway):
         return
 
     def run(self) -> None:
-        """Poll each subscribed symbol and publish changed snapshots."""
-        while not self.stop_event.is_set():
-            with self.subscriptions_lock:
-                subscriptions: list[SubscribeRequest] = list(self.subscriptions.values())
+        """Reuse HTTP connections across batches and wake promptly on reconfiguration."""
+        with Session() as session:
+            while True:
+                with self.lifecycle_lock:
+                    if self.stop_event.is_set():
+                        return
+                    self.wake_event.clear()
+                    source = self.source
+                with self.subscriptions_lock:
+                    subscriptions = list(self.subscriptions.values())
 
-            for req in subscriptions:
-                if self.stop_event.is_set():
-                    break
-                self.poll_symbol(req)
+                if source == EASTMONEY:
+                    for req in subscriptions:
+                        if self.wake_event.is_set():
+                            break
+                        self.poll_symbol(req)
+                else:
+                    for start in range(0, len(subscriptions), BATCH_SIZE):
+                        if self.wake_event.is_set():
+                            break
+                        self.poll_batch(session, subscriptions[start:start + BATCH_SIZE], source)
 
-            self.stop_event.wait(self.poll_interval)
+                self.wake_event.wait(self.poll_interval)
+
+    def poll_batch(self, session: Session, batch: list[SubscribeRequest], source: str) -> None:
+        """In automatic mode, send only missing or invalid Sina quotes to Tencent."""
+        pending = batch
+        errors: list[str] = []
+        providers = (SINA, TENCENT) if source == AUTO else (source,)
+        for provider in providers:
+            if not pending or self.wake_event.is_set():
+                return
+            try:
+                ticks = fetch_quotes(session, provider, pending, self.gateway_name)
+            except RequestException as exc:
+                errors.append(f"{provider} 请求失败（{exc}）")
+                continue
+
+            missing = []
+            for req in pending:
+                tick = ticks.get(req.vt_symbol)
+                if not tick or not self._publish(tick, provider):
+                    missing.append(req)
+            pending = missing
+            if pending:
+                errors.append(f"{provider} 未返回有效行情")
+
+        for req in pending:
+            self._report_failure(req, "，".join(errors))
 
     def poll_symbol(self, req: SubscribeRequest) -> None:
-        """Fetch, normalize and publish a single subscribed symbol snapshot."""
-        key: tuple[str, Exchange] = (req.symbol, req.exchange)
-
+        """Fetch one Eastmoney snapshot using AKShare's single-symbol interface."""
         try:
-            frame: Any = self.api.stock_bid_ask_em(symbol=req.symbol)
-            values: dict[str, Any] = _to_snapshot_values(frame)
+            frame = self.api.stock_bid_ask_em(symbol=req.symbol)
+            values = _to_snapshot_values(frame)
+            tick = _create_tick(
+                self.gateway_name, req.symbol, req.exchange, values, datetime.now(CHINA_TZ), 0
+            )
         except Exception as exc:
-            if self.stop_event.is_set():
-                return
-            if key not in self.failed_symbols:
-                self.write_log(f"获取 {req.vt_symbol} 行情失败：{exc}")
-                self.failed_symbols.add(key)
+            self._report_failure(req, f"{EASTMONEY} {exc}")
             return
-
-        if self.stop_event.is_set():
+        if tick.last_price <= 0:
+            self._report_failure(req, f"{EASTMONEY} 未返回有效最新价")
             return
+        self._publish(tick, EASTMONEY)
 
-        self.failed_symbols.discard(key)
-        tick_datetime: datetime = datetime.now(CHINA_TZ)
-        volume: float = _number(values, "总手")
-        previous: tuple[date, float] | None = self.last_volumes.get(key)
-
-        # AKShare returns cumulative daily volume, so estimate the interval volume from snapshots.
-        if previous and previous[0] == tick_datetime.date():
-            last_volume: float = max(volume - previous[1], 0)
-        else:
-            last_volume = 0
-        self.last_volumes[key] = (tick_datetime.date(), volume)
-
-        tick: TickData = _create_tick(
-            gateway_name=self.gateway_name,
-            symbol=req.symbol,
-            exchange=req.exchange,
-            values=values,
-            tick_datetime=tick_datetime,
-            last_volume=last_volume,
-        )
-        signature: tuple[float, ...] = _tick_signature(tick)
+    def _report_failure(self, req: SubscribeRequest, reason: str) -> None:
+        """Report an outage once per symbol until the feed recovers."""
         with self.lifecycle_lock:
-            if self.stop_event.is_set():
+            if self.wake_event.is_set() or self.stop_event.is_set():
                 return
-            if self.last_signatures.get(key) != signature:
-                self.last_signatures[key] = signature
-                self.on_tick(tick)
+            if req.vt_symbol not in self.failed_symbols:
+                self.write_log(f"获取 {req.vt_symbol} 行情失败：{reason}")
+                self.failed_symbols.add(req.vt_symbol)
+
+    def _publish(self, tick: TickData, provider: str) -> bool:
+        """Return whether the snapshot was usable, including unchanged quotes."""
+        with self.lifecycle_lock:
+            if self.stop_event.is_set() or self.wake_event.is_set():
+                return False
+
+            symbol = tick.vt_symbol
+            previous = self.last_ticks.get(symbol)
+            if previous and tick.datetime < previous.datetime:
+                return False
+            previous_source = previous.extra.get("source") if previous and previous.extra else None
+
+            if symbol in self.failed_symbols:
+                self.failed_symbols.remove(symbol)
+                self.write_log(f"{symbol} 行情已恢复，来源为{provider}")
+            elif self.source == AUTO and previous_source != provider and provider != EASTMONEY:
+                if provider == TENCENT:
+                    self.write_log(f"{symbol} 新浪行情不可用，切换到{TENCENT}")
+                elif previous_source:
+                    self.write_log(f"{symbol} 恢复使用{SINA}")
+
+            # Tencent rounds volume to whole lots. Never count rounding or a new day as a trade.
+            if previous and previous_source == provider and previous.datetime.date() == tick.datetime.date():
+                if _tick_signature(previous) == _tick_signature(tick):
+                    return True
+                tick.last_volume = max(round(tick.volume - previous.volume, 2), 0)
+
+            tick.extra = {"source": provider}
+            self.last_ticks[symbol] = tick
+            self.on_tick(tick)
+            return True

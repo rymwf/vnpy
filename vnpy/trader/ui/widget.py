@@ -940,6 +940,19 @@ class TradingWidget(QtWidgets.QWidget):
         if tick.vt_symbol != self.vt_symbol:
             return
 
+        self.update_depth(tick)
+        if self.price_check.isChecked():
+            self.price_line.setText(self.lp_label.text())
+
+    def update_depth(self, tick: TickData) -> None:
+        """Render a live or cached snapshot without changing the order price."""
+        # A quote gateway may publish the contract only after the first subscription.
+        if self.name_line.text() in ("", tick.symbol):
+            contract = self.main_engine.get_contract(tick.vt_symbol)
+            if contract:
+                self.price_digits = get_digits(contract.pricetick)
+                self.name_line.setText(tick.name or contract.name)
+
         price_digits: int = self.price_digits
 
         self.lp_label.setText(f"{tick.last_price:.{price_digits}f}")
@@ -951,8 +964,10 @@ class TradingWidget(QtWidgets.QWidget):
         if tick.pre_close:
             r: float = (tick.last_price / tick.pre_close - 1) * 100
             self.return_label.setText(f"{r:.2f}%")
+        else:
+            self.return_label.clear()
 
-        if tick.bid_price_2:
+        if tick.bid_price_2 or tick.ask_price_2:
             self.bp2_label.setText(f"{tick.bid_price_2:.{price_digits}f}")
             self.bv2_label.setText(str(tick.bid_volume_2))
             self.ap2_label.setText(f"{tick.ask_price_2:.{price_digits}f}")
@@ -972,9 +987,8 @@ class TradingWidget(QtWidgets.QWidget):
             self.bv5_label.setText(str(tick.bid_volume_5))
             self.ap5_label.setText(f"{tick.ask_price_5:.{price_digits}f}")
             self.av5_label.setText(str(tick.ask_volume_5))
-
-        if self.price_check.isChecked():
-            self.price_line.setText(f"{tick.last_price:.{price_digits}f}")
+        elif self.bp2_label.text():
+            self.clear_depth_levels()
 
     def set_vt_symbol(self) -> None:
         """
@@ -1019,6 +1033,11 @@ class TradingWidget(QtWidgets.QWidget):
 
         self.main_engine.subscribe(req, gateway_name)
 
+        # A snapshot feed may not send another tick until the quote changes.
+        tick = self.main_engine.get_tick(vt_symbol)
+        if tick and tick.gateway_name == gateway_name:
+            self.update_depth(tick)
+
     def clear_label_text(self) -> None:
         """
         Clear text on all labels.
@@ -1027,24 +1046,28 @@ class TradingWidget(QtWidgets.QWidget):
         self.return_label.setText("")
 
         self.bv1_label.setText("")
+        self.av1_label.setText("")
+        self.bp1_label.setText("")
+        self.ap1_label.setText("")
+        self.clear_depth_levels()
+
+    def clear_depth_levels(self) -> None:
+        """Clear levels two through five when a snapshot has only top-of-book data."""
         self.bv2_label.setText("")
         self.bv3_label.setText("")
         self.bv4_label.setText("")
         self.bv5_label.setText("")
 
-        self.av1_label.setText("")
         self.av2_label.setText("")
         self.av3_label.setText("")
         self.av4_label.setText("")
         self.av5_label.setText("")
 
-        self.bp1_label.setText("")
         self.bp2_label.setText("")
         self.bp3_label.setText("")
         self.bp4_label.setText("")
         self.bp5_label.setText("")
 
-        self.ap1_label.setText("")
         self.ap2_label.setText("")
         self.ap3_label.setText("")
         self.ap4_label.setText("")

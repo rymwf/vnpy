@@ -134,7 +134,7 @@ def test_connect_registers_configured_strategy_contracts(monkeypatch) -> None:
     fake_akshare = SimpleNamespace(stock_bid_ask_em=lambda symbol: make_frame())
     monkeypatch.setitem(sys.modules, "akshare", fake_akshare)
 
-    gateway.connect({"symbol_list": "600519.SSE, 000001.SZSE", "poll_interval": 60})
+    gateway.connect({"source": "东方财富", "symbol_list": "600519.SSE, 000001.SZSE", "poll_interval": 60})
     gateway.close()
 
     contracts = [event.data for event in event_sink.events if isinstance(event.data, ContractData)]

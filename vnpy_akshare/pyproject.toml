@@ -5,11 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "vnpy-akshare"
 version = "1.0.0"
-description = "AKShare quote gateway for VeighNa"
+description = "A-share quotes from Sina, Tencent and AKShare for VeighNa"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "akshare>=1.20.76,<2",
+    "requests>=2.32.0",
     "vnpy>=4.5.0",
 ]
 

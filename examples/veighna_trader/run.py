@@ -1,6 +1,8 @@
 """
-Launch VeighNa Trader with CTP, CTA strategy, backtesting, and data manager.
+Launch VeighNa Trader with CTP, optional AKShare quotes, CTA apps, and data manager.
 """
+
+from importlib.util import find_spec
 
 from vnpy.event import EventEngine
 
@@ -46,7 +48,7 @@ from vnpy_datamanager import DataManagerApp
 
 def main():
     """
-    Create the main window with CTP, CTA strategy, CTA backtester, and data manager.
+    Register gateways and apps before creating the main window.
     """
     qapp = create_qapp()
 
@@ -69,6 +71,11 @@ def main():
     # main_engine.add_gateway(DaGateway)
     # main_engine.add_gateway(RohonGateway)
     # main_engine.add_gateway(TtsGateway)
+
+    if (akshare_spec := find_spec("vnpy_akshare")) and akshare_spec.origin:
+        from vnpy_akshare import AkshareGateway
+
+        main_engine.add_gateway(AkshareGateway)
 
     # main_engine.add_app(PaperAccountApp)
     main_engine.add_app(CtaStrategyApp)
