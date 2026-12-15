@@ -5,6 +5,7 @@ from vnpy.trader.ui import MainWindow, create_qapp
 from vnpy_ctp import CtpGateway
 from vnpy_ctastrategy import CtaStrategyApp
 from vnpy_ctabacktester import CtaBacktesterApp
+from examples.veighna_trader.watchlist import WatchlistApp
 
 
 def main():
@@ -17,6 +18,7 @@ def main():
     main_engine.add_gateway(CtpGateway)
     main_engine.add_app(CtaStrategyApp)
     main_engine.add_app(CtaBacktesterApp)
+    main_engine.add_app(WatchlistApp)
 
     main_window = MainWindow(main_engine, event_engine)
     main_window.showMaximized()

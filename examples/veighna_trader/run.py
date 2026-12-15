@@ -7,6 +7,11 @@ from vnpy.event import EventEngine
 from vnpy.trader.engine import MainEngine
 from vnpy.trader.ui import MainWindow, create_qapp
 
+if __package__:
+    from .watchlist import WatchlistApp
+else:
+    from watchlist import WatchlistApp
+
 from vnpy_ctp import CtpGateway
 # from vnpy_ctptest import CtptestGateway
 # from vnpy_mini import MiniGateway
@@ -77,6 +82,7 @@ def main():
     # main_engine.add_app(RpcServiceApp)
     # main_engine.add_app(ExcelRtdApp)
     main_engine.add_app(DataManagerApp)
+    main_engine.add_app(WatchlistApp)
     # main_engine.add_app(DataRecorderApp)
     # main_engine.add_app(RiskManagerApp)
     # main_engine.add_app(WebTraderApp)
