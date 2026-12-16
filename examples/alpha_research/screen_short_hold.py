@@ -94,7 +94,6 @@ def _screen_bars(
     if len(bars) < 250 or bars[-1].datetime.date() > as_of:
         return None
 
-    open_prices = np.asarray([bar.open_price for bar in bars], dtype=np.float64)
     close = np.asarray([bar.close_price for bar in bars], dtype=np.float64)
     volume = np.asarray([bar.volume for bar in bars], dtype=np.float64)
     turnover = np.asarray([bar.turnover for bar in bars], dtype=np.float64)
